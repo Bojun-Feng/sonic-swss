@@ -1,7 +1,7 @@
 import json
 import time
 
-from dvslib.dvs_common import wait_for_result
+from dvslib.dvs_common import wait_for_result, PollingConfig
 from swsscommon import swsscommon
 
 DEFAULT_MTU = "9100"
@@ -171,8 +171,15 @@ class TestSubPortIntf(object):
             dvs.servers[srv_idx].runcmd("ip link set dev eth0 " + status)
         else:
             assert port_name.startswith(SUBINTF_LAG_PREFIX)
-            dvs.runcmd("bash -c 'echo " + ("1" if status == "up" else "0") +
-                       " > /sys/class/net/" + port_name + "/carrier'")
+            carrier = "1" if status == "up" else "0"
+
+            def _set_carrier():
+                (ec, out) = dvs.runcmd("bash -c 'echo {0} > /sys/class/net/{1}/carrier && cat /sys/class/net/{1}/carrier'"
+                                       .format(carrier, port_name))
+                return (ec == 0 and out.strip() == carrier, out)
+
+            wait_for_result(_set_carrier, PollingConfig(polling_interval=1, timeout=30, strict=True),
+                            failure_message="{} carrier was not set to {}".format(port_name, carrier))
         time.sleep(1)
 
     def set_parent_port_admin_status(self, dvs, port_name, status):
