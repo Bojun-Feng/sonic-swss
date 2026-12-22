@@ -1329,7 +1329,8 @@ bool FgNhgOrch::isRouteFineGrained(sai_object_id_t vrf_id, const IpPrefix &ipPre
 {
     SWSS_LOG_ENTER();
 
-    if (!isFineGrainedConfigured || (vrf_id != gVirtualRouterId))
+    /* A route without next hops, such as a blackhole, is not fine grained even if its prefix is configured */
+    if (!isFineGrainedConfigured || (vrf_id != gVirtualRouterId) || nextHops.getSize() == 0)
     {
         SWSS_LOG_DEBUG("Route %s:%s vrf %" PRIx64 " NOT fine grained ECMP",
                         ipPrefix.to_string().c_str(), nextHops.to_string().c_str(), vrf_id);

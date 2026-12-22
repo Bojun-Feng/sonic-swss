@@ -3269,4 +3269,163 @@ namespace routeorch_test
         EXPECT_TRUE(gNeighOrch->m_tunnelHostRoutes.empty());
         gNeighOrch->m_syncdNextHops.erase(tunnel_nh);
     }
+
+    /* Blackhole routes while fine grained ECMP is configured, but only for FG_PREFIX */
+    class FgNhgBlackholeTest : public RouteOrchTest
+    {
+    protected:
+        const string FG_PREFIX = "2.2.2.0/24";
+        const string OTHER_PREFIX = "3.3.3.0/24";
+        const NextHopKey NH2{"10.0.0.2@Ethernet0"};
+        const NextHopKey NH3{"10.0.0.3@Ethernet0"};
+        VNetOrch *m_vnetOrch = nullptr;
+
+        void TearDown() override
+        {
+            RouteOrchTest::TearDown();
+            delete m_vnetOrch;
+            m_vnetOrch = nullptr;
+            unsetenv("platform");
+        }
+
+        void SetUp() override
+        {
+            RouteOrchTest::SetUp();
+
+            /* FgNhgOrch needs both to program a fine grained group on the virtual switch */
+            setenv("platform", VS_PLATFORM_SUBSTRING, 1);
+            m_vnetOrch = new VNetOrch(m_app_db.get(), APP_VNET_TABLE_NAME);
+            gDirectory.set(m_vnetOrch);
+
+            Feed(gFgNhgOrch, CFG_FG_NHG, {"fg", "SET", {{"bucket_size", "60"}, {"match_mode", "route-based"}}});
+            Feed(gFgNhgOrch, CFG_FG_NHG_PREFIX, {FG_PREFIX, "SET", {{"FG_NHG", "fg"}}});
+            Feed(gFgNhgOrch, CFG_FG_NHG_MEMBER, {"10.0.0.2", "SET", {{"FG_NHG", "fg"}, {"bank", "0"}}});
+            Feed(gFgNhgOrch, CFG_FG_NHG_MEMBER, {"10.0.0.3", "SET", {{"FG_NHG", "fg"}, {"bank", "0"}}});
+        }
+
+        void Feed(Orch *orch, const string &table, const KeyOpFieldsValuesTuple &entry)
+        {
+            auto consumer = dynamic_cast<Consumer *>(orch->getExecutor(table));
+            ASSERT_NE(consumer, nullptr);
+            deque<KeyOpFieldsValuesTuple> entries{entry};
+            consumer->addToSync(entries);
+            orch->doTask();
+            EXPECT_TRUE(consumer->m_toSync.empty());
+        }
+
+        void SetNextHops(const string &prefix, const string &nexthops, const string &ifnames)
+        {
+            Feed(gRouteOrch, APP_ROUTE_TABLE_NAME, {prefix, "SET", {{"nexthop", nexthops}, {"ifname", ifnames}}});
+        }
+
+        void SetBlackhole(const string &prefix)
+        {
+            Feed(gRouteOrch, APP_ROUTE_TABLE_NAME, {prefix, "SET", {{"blackhole", "true"}}});
+        }
+
+        /* False if the route is missing or the attribute was never set */
+        bool GetRouteAttr(const string &prefix, sai_attribute_t &attr)
+        {
+            sai_route_entry_t route{};
+            route.switch_id = gSwitchId;
+            route.vr_id = gVirtualRouterId;
+            copy(route.destination, IpPrefix(prefix));
+            return old_sai_route_api->get_route_entry_attribute(&route, 1, &attr) == SAI_STATUS_SUCCESS;
+        }
+
+        sai_packet_action_t Action(const string &prefix)
+        {
+            sai_attribute_t attr{};
+            attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
+            return GetRouteAttr(prefix, attr) ? static_cast<sai_packet_action_t>(attr.value.s32) : SAI_PACKET_ACTION_FORWARD;
+        }
+
+        sai_object_id_t NextHopId(const string &prefix)
+        {
+            sai_attribute_t attr{};
+            attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+            return GetRouteAttr(prefix, attr) ? attr.value.oid : SAI_NULL_OBJECT_ID;
+        }
+
+        /* Type of a next hop group, or -1 if there is no such group */
+        int GroupType(sai_object_id_t oid)
+        {
+            sai_attribute_t attr{};
+            attr.id = SAI_NEXT_HOP_GROUP_ATTR_TYPE;
+            return sai_next_hop_group_api->get_next_hop_group_attribute(oid, 1, &attr) == SAI_STATUS_SUCCESS ? attr.value.s32 : -1;
+        }
+    };
+
+    TEST_F(FgNhgBlackholeTest, RouteChangedToBlackholeDropsAndRecovers)
+    {
+        struct
+        {
+            string name, prefix, nexthops, ifnames;
+            int group_type; // -1: the route points at the next hop itself
+        } cases[] = {
+            {"next hop route", OTHER_PREFIX, "10.0.0.2", "Ethernet0", -1},
+            {"ECMP route", OTHER_PREFIX, "10.0.0.2,10.0.0.3", "Ethernet0,Ethernet0", SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP},
+            {"FG route", FG_PREFIX, "10.0.0.2,10.0.0.3", "Ethernet0,Ethernet0", SAI_NEXT_HOP_GROUP_TYPE_FINE_GRAIN_ECMP},
+        };
+
+        for (const auto &tc : cases)
+        {
+            SCOPED_TRACE(tc.name);
+            const int nh2_refs = gNeighOrch->getNextHopRefCount(NH2);
+            const int nh3_refs = gNeighOrch->getNextHopRefCount(NH3);
+
+            for (int round = 0; round < 2; round++)
+            {
+                SCOPED_TRACE(round ? "after a blackhole" : "new route");
+                SetNextHops(tc.prefix, tc.nexthops, tc.ifnames);
+                const sai_object_id_t old_id = NextHopId(tc.prefix);
+                EXPECT_EQ(Action(tc.prefix), SAI_PACKET_ACTION_FORWARD);
+                EXPECT_EQ(GroupType(old_id), tc.group_type);
+                if (tc.group_type == -1)
+                {
+                    EXPECT_EQ(old_id, gNeighOrch->getNextHopId(NH2));
+                }
+
+                SetBlackhole(tc.prefix);
+                EXPECT_EQ(Action(tc.prefix), SAI_PACKET_ACTION_DROP);
+                EXPECT_EQ(NextHopId(tc.prefix), SAI_NULL_OBJECT_ID);
+                EXPECT_EQ(GroupType(old_id), -1);
+                EXPECT_EQ(gNeighOrch->getNextHopRefCount(NH2), nh2_refs);
+                EXPECT_EQ(gNeighOrch->getNextHopRefCount(NH3), nh3_refs);
+            }
+
+            Feed(gRouteOrch, APP_ROUTE_TABLE_NAME, {tc.prefix, "DEL", {}});
+        }
+    }
+
+    TEST_F(FgNhgBlackholeTest, NewBlackholeRouteDrops)
+    {
+        SetBlackhole(OTHER_PREFIX);
+        EXPECT_EQ(Action(OTHER_PREFIX), SAI_PACKET_ACTION_DROP);
+        EXPECT_EQ(NextHopId(OTHER_PREFIX), SAI_NULL_OBJECT_ID);
+    }
+
+    TEST_F(FgNhgBlackholeTest, NewBlackholeRouteForFgPrefixDrops)
+    {
+        SetBlackhole(FG_PREFIX);
+        EXPECT_EQ(Action(FG_PREFIX), SAI_PACKET_ACTION_DROP);
+        EXPECT_EQ(NextHopId(FG_PREFIX), SAI_NULL_OBJECT_ID);
+    }
+
+    TEST_F(FgNhgBlackholeTest, NextHopRoutesKeepTheirGroupType)
+    {
+        /* Every route over 10.0.0.3 alone is fine grained as well */
+        Feed(gFgNhgOrch, CFG_FG_NHG_MEMBER, {"10.0.0.3", "DEL", {}});
+        Feed(gFgNhgOrch, CFG_FG_NHG, {"fg_nexthop", "SET", {{"bucket_size", "60"}, {"match_mode", "nexthop-based"}}});
+        Feed(gFgNhgOrch, CFG_FG_NHG_MEMBER, {"10.0.0.3", "SET", {{"FG_NHG", "fg_nexthop"}, {"bank", "0"}}});
+
+        SetNextHops(FG_PREFIX, "10.0.0.2", "Ethernet0");
+        EXPECT_EQ(GroupType(NextHopId(FG_PREFIX)), SAI_NEXT_HOP_GROUP_TYPE_FINE_GRAIN_ECMP);
+
+        SetNextHops("4.4.4.0/24", "10.0.0.3", "Ethernet0");
+        EXPECT_EQ(GroupType(NextHopId("4.4.4.0/24")), SAI_NEXT_HOP_GROUP_TYPE_FINE_GRAIN_ECMP);
+
+        SetNextHops(OTHER_PREFIX, "10.0.0.2", "Ethernet0");
+        EXPECT_EQ(NextHopId(OTHER_PREFIX), gNeighOrch->getNextHopId(NH2));
+    }
 }
